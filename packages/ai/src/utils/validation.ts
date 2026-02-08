@@ -1,3 +1,14 @@
+/**
+ * PATCH: pi-ai validation.ts - Claude Code Parameter Compatibility
+ *
+ * This patch adds support for Claude Code style parameters (file_path, old_string, new_string)
+ * by normalizing them to pi-coding-agent conventions (path, oldText, newText) BEFORE validation.
+ *
+ * INSTRUCTIONS:
+ * Replace the content of: pi-mono/packages/ai/src/utils/validation.ts
+ * with this entire file.
+ */
+
 import AjvModule from "ajv";
 import addFormatsModule from "ajv-formats";
 
@@ -44,6 +55,39 @@ export function validateToolCall(tools: Tool[], toolCall: ToolCall): any {
 }
 
 /**
+ * Normalize Claude Code style parameters to pi-coding-agent conventions.
+ * This allows models trained on Claude Code to work without getting stuck in tool-call loops.
+ *
+ * Mappings:
+ *   file_path  → path     (read, write, edit tools)
+ *   old_string → oldText  (edit tool)
+ *   new_string → newText  (edit tool)
+ */
+function normalizeClaudeCodeParams(args: Record<string, unknown>): Record<string, unknown> {
+	const normalized = { ...args };
+
+	// file_path → path (read, write, edit)
+	if ("file_path" in normalized && !("path" in normalized)) {
+		normalized.path = normalized.file_path;
+		delete normalized.file_path;
+	}
+
+	// old_string → oldText (edit)
+	if ("old_string" in normalized && !("oldText" in normalized)) {
+		normalized.oldText = normalized.old_string;
+		delete normalized.old_string;
+	}
+
+	// new_string → newText (edit)
+	if ("new_string" in normalized && !("newText" in normalized)) {
+		normalized.newText = normalized.new_string;
+		delete normalized.new_string;
+	}
+
+	return normalized;
+}
+
+/**
  * Validates tool call arguments against the tool's TypeBox schema
  * @param tool The tool definition with TypeBox schema
  * @param toolCall The tool call from the LLM
@@ -55,14 +99,16 @@ export function validateToolArguments(tool: Tool, toolCall: ToolCall): any {
 	if (!ajv || isBrowserExtension) {
 		// Trust the LLM's output without validation
 		// Browser extensions can't use AJV due to Manifest V3 CSP restrictions
-		return toolCall.arguments;
+		// Still normalize Claude Code params for compatibility
+		return normalizeClaudeCodeParams(toolCall.arguments as Record<string, unknown>);
 	}
 
 	// Compile the schema
 	const validate = ajv.compile(tool.parameters);
 
-	// Clone arguments so AJV can safely mutate for type coercion
-	const args = structuredClone(toolCall.arguments);
+	// Clone and normalize arguments for Claude Code compatibility
+	// This must happen BEFORE validation so file_path/old_string/new_string are accepted
+	const args = normalizeClaudeCodeParams(structuredClone(toolCall.arguments) as Record<string, unknown>);
 
 	// Validate the arguments (AJV mutates args in-place for type coercion)
 	if (validate(args)) {
