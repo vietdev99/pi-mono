@@ -6,6 +6,13 @@
  * It is only intended for CLI use, not browser environments.
  */
 import { generatePKCE } from "./pkce.js";
+let _createServer = null;
+let _httpImportPromise = null;
+if (typeof process !== "undefined" && (process.versions?.node || process.versions?.bun)) {
+    _httpImportPromise = import("node:http").then((m) => {
+        _createServer = m.createServer;
+    });
+}
 // Antigravity OAuth credentials (different from Gemini CLI)
 const decode = (s) => atob(s);
 const CLIENT_ID = decode("MTA3MTAwNjA2MDU5MS10bWhzc2luMmgyMWxjcmUyMzV2dG9sb2poNGc0MDNlcC5hcHBzLmdvb2dsZXVzZXJjb250ZW50LmNvbQ==");
@@ -26,8 +33,18 @@ const DEFAULT_PROJECT_ID = "rising-fact-p41fc";
 /**
  * Start a local HTTP server to receive the OAuth callback
  */
+async function getNodeCreateServer() {
+    if (_createServer)
+        return _createServer;
+    if (_httpImportPromise) {
+        await _httpImportPromise;
+    }
+    if (_createServer)
+        return _createServer;
+    throw new Error("Antigravity OAuth is only available in Node.js environments");
+}
 async function startCallbackServer() {
-    const { createServer } = await import("http");
+    const createServer = await getNodeCreateServer();
     return new Promise((resolve, reject) => {
         let result = null;
         let cancelled = false;
@@ -149,9 +166,9 @@ async function discoverProject(accessToken, onProgress) {
     return DEFAULT_PROJECT_ID;
 }
 /**
- * Get user info (email and picture) from the access token
+ * Get user email from the access token
  */
-async function getUserInfo(accessToken) {
+async function getUserEmail(accessToken) {
     try {
         const response = await fetch("https://www.googleapis.com/oauth2/v1/userinfo?alt=json", {
             headers: {
@@ -160,13 +177,13 @@ async function getUserInfo(accessToken) {
         });
         if (response.ok) {
             const data = (await response.json());
-            return { email: data.email, picture: data.picture };
+            return data.email;
         }
     }
     catch {
-        // Ignore errors, user info is optional
+        // Ignore errors, email is optional
     }
-    return {};
+    return undefined;
 }
 /**
  * Refresh Antigravity token
@@ -314,9 +331,9 @@ export async function loginAntigravity(onAuth, onProgress, onManualCodeInput) {
         if (!tokenData.refresh_token) {
             throw new Error("No refresh token received. Please try again.");
         }
-        // Get user info (email and avatar)
+        // Get user email
         onProgress?.("Getting user info...");
-        const userInfo = await getUserInfo(tokenData.access_token);
+        const email = await getUserEmail(tokenData.access_token);
         // Discover project
         const projectId = await discoverProject(tokenData.access_token, onProgress);
         // Calculate expiry time (current time + expires_in seconds - 5 min buffer)
@@ -326,8 +343,7 @@ export async function loginAntigravity(onAuth, onProgress, onManualCodeInput) {
             access: tokenData.access_token,
             expires: expiresAt,
             projectId,
-            email: userInfo.email,
-            picture: userInfo.picture,
+            email,
         };
         return credentials;
     }

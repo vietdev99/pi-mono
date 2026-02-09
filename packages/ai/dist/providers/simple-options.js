@@ -4,9 +4,11 @@ export function buildBaseOptions(model, options, apiKey) {
         maxTokens: options?.maxTokens || Math.min(model.maxTokens, 32000),
         signal: options?.signal,
         apiKey: apiKey || options?.apiKey,
+        cacheRetention: options?.cacheRetention,
         sessionId: options?.sessionId,
         headers: options?.headers,
         onPayload: options?.onPayload,
+        maxRetryDelayMs: options?.maxRetryDelayMs,
     };
 }
 export function clampReasoning(effort) {

@@ -1,14 +1,7 @@
 import "./providers/register-builtins.js";
+import "./utils/http-proxy.js";
 import { getApiProvider } from "./api-registry.js";
 export { getEnvApiKey } from "./env-api-keys.js";
-// Set up http proxy according to env variables for `fetch` based SDKs in Node.js.
-// Bun has builtin support for this.
-if (typeof process !== "undefined" && process.versions?.node) {
-    import("undici").then((m) => {
-        const { EnvHttpProxyAgent, setGlobalDispatcher } = m;
-        setGlobalDispatcher(new EnvHttpProxyAgent());
-    });
-}
 function resolveApiProvider(api) {
     const provider = getApiProvider(api);
     if (!provider) {

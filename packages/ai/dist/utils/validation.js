@@ -1,3 +1,13 @@
+/**
+ * PATCH: pi-ai validation.ts - Claude Code Parameter Compatibility
+ *
+ * This patch adds support for Claude Code style parameters (file_path, old_string, new_string)
+ * by normalizing them to pi-coding-agent conventions (path, oldText, newText) BEFORE validation.
+ *
+ * INSTRUCTIONS:
+ * Replace the content of: pi-mono/packages/ai/src/utils/validation.ts
+ * with this entire file.
+ */
 import AjvModule from "ajv";
 import addFormatsModule from "ajv-formats";
 // Handle both default and named exports
@@ -40,6 +50,11 @@ export function validateToolCall(tools, toolCall) {
 /**
  * Normalize Claude Code style parameters to pi-coding-agent conventions.
  * This allows models trained on Claude Code to work without getting stuck in tool-call loops.
+ *
+ * Mappings:
+ *   file_path  → path     (read, write, edit tools)
+ *   old_string → oldText  (edit tool)
+ *   new_string → newText  (edit tool)
  */
 function normalizeClaudeCodeParams(args) {
     const normalized = { ...args };

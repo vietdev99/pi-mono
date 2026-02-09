@@ -348,7 +348,7 @@ function buildParams(model, context, options) {
         params.temperature = options.temperature;
     }
     if (context.tools) {
-        params.tools = convertTools(context.tools);
+        params.tools = convertTools(context.tools, compat);
     }
     else if (hasToolHistory(context.messages)) {
         // Anthropic (via LiteLLM/proxy) requires tools param when conversation has tool_calls/tool_results
@@ -362,6 +362,10 @@ function buildParams(model, context, options) {
         // Must explicitly disable since z.ai defaults to thinking enabled
         params.thinking = { type: options?.reasoningEffort ? "enabled" : "disabled" };
     }
+    else if (compat.thinkingFormat === "qwen" && model.reasoning) {
+        // Qwen uses enable_thinking: boolean
+        params.enable_thinking = !!options?.reasoningEffort;
+    }
     else if (options?.reasoningEffort && model.reasoning && compat.supportsReasoningEffort) {
         // OpenAI-style reasoning_effort
         params.reasoning_effort = options.reasoningEffort;
@@ -369,6 +373,18 @@ function buildParams(model, context, options) {
     // OpenRouter provider routing preferences
     if (model.baseUrl.includes("openrouter.ai") && model.compat?.openRouterRouting) {
         params.provider = model.compat.openRouterRouting;
+    }
+    // Vercel AI Gateway provider routing preferences
+    if (model.baseUrl.includes("ai-gateway.vercel.sh") && model.compat?.vercelGatewayRouting) {
+        const routing = model.compat.vercelGatewayRouting;
+        if (routing.only || routing.order) {
+            const gatewayOptions = {};
+            if (routing.only)
+                gatewayOptions.only = routing.only;
+            if (routing.order)
+                gatewayOptions.order = routing.order;
+            params.providerOptions = { gateway: gatewayOptions };
+        }
     }
     return params;
 }
@@ -622,14 +638,15 @@ export function convertMessages(model, context, compat) {
     }
     return params;
 }
-function convertTools(tools) {
+function convertTools(tools, compat) {
     return tools.map((tool) => ({
         type: "function",
         function: {
             name: tool.name,
             description: tool.description,
             parameters: tool.parameters, // TypeBox already generates JSON Schema
-            strict: false, // Disable strict mode to allow optional parameters without null unions
+            // Only include strict if provider supports it. Some reject unknown fields.
+            ...(compat.supportsStrictMode !== false && { strict: false }),
         },
     }));
 }
@@ -687,6 +704,8 @@ function detectCompat(model) {
         requiresMistralToolIds: isMistral,
         thinkingFormat: isZai ? "zai" : "openai",
         openRouterRouting: {},
+        vercelGatewayRouting: {},
+        supportsStrictMode: true,
     };
 }
 /**
@@ -709,6 +728,8 @@ function getCompat(model) {
         requiresMistralToolIds: model.compat.requiresMistralToolIds ?? detected.requiresMistralToolIds,
         thinkingFormat: model.compat.thinkingFormat ?? detected.thinkingFormat,
         openRouterRouting: model.compat.openRouterRouting ?? {},
+        vercelGatewayRouting: model.compat.vercelGatewayRouting ?? detected.vercelGatewayRouting,
+        supportsStrictMode: model.compat.supportsStrictMode ?? detected.supportsStrictMode,
     };
 }
 //# sourceMappingURL=openai-completions.js.map

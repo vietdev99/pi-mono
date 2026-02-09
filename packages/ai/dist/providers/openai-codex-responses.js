@@ -13,7 +13,7 @@ import { buildBaseOptions, clampReasoning } from "./simple-options.js";
 // ============================================================================
 // Configuration
 // ============================================================================
-const CODEX_URL = "https://chatgpt.com/backend-api/codex/responses";
+const DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
 const JWT_CLAIM_PATH = "https://api.openai.com/auth";
 const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 1000;
@@ -89,7 +89,7 @@ export const streamOpenAICodexResponses = (model, context, options) => {
                     throw new Error("Request was aborted");
                 }
                 try {
-                    response = await fetch(CODEX_URL, {
+                    response = await fetch(resolveCodexUrl(model.baseUrl), {
                         method: "POST",
                         headers,
                         body: bodyJson,
@@ -198,13 +198,22 @@ function buildRequestBody(model, context, options) {
 }
 function clampReasoningEffort(modelId, effort) {
     const id = modelId.includes("/") ? modelId.split("/").pop() : modelId;
-    if (id.startsWith("gpt-5.2") && effort === "minimal")
+    if ((id.startsWith("gpt-5.2") || id.startsWith("gpt-5.3")) && effort === "minimal")
         return "low";
     if (id === "gpt-5.1" && effort === "xhigh")
         return "high";
     if (id === "gpt-5.1-codex-mini")
         return effort === "high" || effort === "xhigh" ? "high" : "medium";
     return effort;
+}
+function resolveCodexUrl(baseUrl) {
+    const raw = baseUrl && baseUrl.trim().length > 0 ? baseUrl : DEFAULT_CODEX_BASE_URL;
+    const normalized = raw.replace(/\/+$/, "");
+    if (normalized.endsWith("/codex/responses"))
+        return normalized;
+    if (normalized.endsWith("/codex"))
+        return `${normalized}/responses`;
+    return `${normalized}/codex/responses`;
 }
 // ============================================================================
 // Response Processing

@@ -6,6 +6,13 @@
  * It is only intended for CLI use, not browser environments.
  */
 import { generatePKCE } from "./pkce.js";
+let _createServer = null;
+let _httpImportPromise = null;
+if (typeof process !== "undefined" && (process.versions?.node || process.versions?.bun)) {
+    _httpImportPromise = import("node:http").then((m) => {
+        _createServer = m.createServer;
+    });
+}
 const decode = (s) => atob(s);
 const CLIENT_ID = decode("NjgxMjU1ODA5Mzk1LW9vOGZ0Mm9wcmRybnA5ZTNhcWY2YXYzaG1kaWIxMzVqLmFwcHMuZ29vZ2xldXNlcmNvbnRlbnQuY29t");
 const CLIENT_SECRET = decode("R09DU1BYLTR1SGdNUG0tMW83U2stZ2VWNkN1NWNsWEZzeGw=");
@@ -21,8 +28,18 @@ const CODE_ASSIST_ENDPOINT = "https://cloudcode-pa.googleapis.com";
 /**
  * Start a local HTTP server to receive the OAuth callback
  */
+async function getNodeCreateServer() {
+    if (_createServer)
+        return _createServer;
+    if (_httpImportPromise) {
+        await _httpImportPromise;
+    }
+    if (_createServer)
+        return _createServer;
+    throw new Error("Gemini CLI OAuth is only available in Node.js environments");
+}
 async function startCallbackServer() {
-    const { createServer } = await import("http");
+    const createServer = await getNodeCreateServer();
     return new Promise((resolve, reject) => {
         let result = null;
         let cancelled = false;

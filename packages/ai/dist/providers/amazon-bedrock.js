@@ -1,4 +1,4 @@
-import { BedrockRuntimeClient, StopReason as BedrockStopReason, CachePointType, ConversationRole, ConverseStreamCommand, ImageFormat, ToolResultStatus, } from "@aws-sdk/client-bedrock-runtime";
+import { BedrockRuntimeClient, StopReason as BedrockStopReason, CachePointType, CacheTTL, ConversationRole, ConverseStreamCommand, ImageFormat, ToolResultStatus, } from "@aws-sdk/client-bedrock-runtime";
 import { calculateCost } from "../models.js";
 import { AssistantMessageEventStream } from "../utils/event-stream.js";
 import { parseStreamingJson } from "../utils/json-parse.js";
@@ -33,6 +33,13 @@ export const streamBedrock = (model, context, options = {}) => {
         // in Node.js/Bun environment only
         if (typeof process !== "undefined" && (process.versions?.node || process.versions?.bun)) {
             config.region = config.region || process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION;
+            // Support proxies that don't need authentication
+            if (process.env.AWS_BEDROCK_SKIP_AUTH === "1") {
+                config.credentials = {
+                    accessKeyId: "dummy-access-key",
+                    secretAccessKey: "dummy-secret-key",
+                };
+            }
             if (process.env.HTTP_PROXY ||
                 process.env.HTTPS_PROXY ||
                 process.env.NO_PROXY ||
@@ -50,14 +57,20 @@ export const streamBedrock = (model, context, options = {}) => {
                     httpsAgent: agent,
                 });
             }
+            else if (process.env.AWS_BEDROCK_FORCE_HTTP1 === "1") {
+                // Some custom endpoints require HTTP/1.1 instead of HTTP/2
+                const nodeHttpHandler = await import("@smithy/node-http-handler");
+                config.requestHandler = new nodeHttpHandler.NodeHttpHandler();
+            }
         }
         config.region = config.region || "us-east-1";
         try {
             const client = new BedrockRuntimeClient(config);
+            const cacheRetention = resolveCacheRetention(options.cacheRetention);
             const commandInput = {
                 modelId: model.id,
-                messages: convertMessages(context, model),
-                system: buildSystemPrompt(context.systemPrompt, model),
+                messages: convertMessages(context, model, cacheRetention),
+                system: buildSystemPrompt(context.systemPrompt, model, cacheRetention),
                 inferenceConfig: { maxTokens: options.maxTokens, temperature: options.temperature },
                 toolConfig: convertToolConfig(context.tools, options.toolChoice),
                 additionalModelRequestFields: buildAdditionalModelRequestFields(model, options),
@@ -131,6 +144,13 @@ export const streamSimpleBedrock = (model, context, options) => {
         return streamBedrock(model, context, { ...base, reasoning: undefined });
     }
     if (model.id.includes("anthropic.claude") || model.id.includes("anthropic/claude")) {
+        if (supportsAdaptiveThinking(model.id)) {
+            return streamBedrock(model, context, {
+                ...base,
+                reasoning: options.reasoning,
+                thinkingBudgets: options.thinkingBudgets,
+            });
+        }
         const adjusted = adjustMaxTokensForThinking(base.maxTokens || 0, model.maxTokens, options.reasoning, options.thinkingBudgets);
         return streamBedrock(model, context, {
             ...base,
@@ -246,10 +266,47 @@ function handleContentBlockStop(event, blocks, output, stream) {
     }
 }
 /**
+ * Check if the model supports adaptive thinking (Opus 4.6+).
+ */
+function supportsAdaptiveThinking(modelId) {
+    return modelId.includes("opus-4-6") || modelId.includes("opus-4.6");
+}
+function mapThinkingLevelToEffort(level) {
+    switch (level) {
+        case "minimal":
+        case "low":
+            return "low";
+        case "medium":
+            return "medium";
+        case "high":
+            return "high";
+        case "xhigh":
+            return "max";
+        default:
+            return "high";
+    }
+}
+/**
+ * Resolve cache retention preference.
+ * Defaults to "short" and uses PI_CACHE_RETENTION for backward compatibility.
+ */
+function resolveCacheRetention(cacheRetention) {
+    if (cacheRetention) {
+        return cacheRetention;
+    }
+    if (typeof process !== "undefined" && process.env.PI_CACHE_RETENTION === "long") {
+        return "long";
+    }
+    return "short";
+}
+/**
  * Check if the model supports prompt caching.
  * Supported: Claude 3.5 Haiku, Claude 3.7 Sonnet, Claude 4.x models
  */
 function supportsPromptCaching(model) {
+    if (model.cost.cacheRead || model.cost.cacheWrite) {
+        return true;
+    }
     const id = model.id.toLowerCase();
     // Claude 4.x models (opus-4, sonnet-4, haiku-4)
     if (id.includes("claude") && (id.includes("-4-") || id.includes("-4.")))
@@ -272,13 +329,15 @@ function supportsThinkingSignature(model) {
     const id = model.id.toLowerCase();
     return id.includes("anthropic.claude") || id.includes("anthropic/claude");
 }
-function buildSystemPrompt(systemPrompt, model) {
+function buildSystemPrompt(systemPrompt, model, cacheRetention) {
     if (!systemPrompt)
         return undefined;
     const blocks = [{ text: sanitizeSurrogates(systemPrompt) }];
-    // Add cache point for supported Claude models
-    if (supportsPromptCaching(model)) {
-        blocks.push({ cachePoint: { type: CachePointType.DEFAULT } });
+    // Add cache point for supported Claude models when caching is enabled
+    if (cacheRetention !== "none" && supportsPromptCaching(model)) {
+        blocks.push({
+            cachePoint: { type: CachePointType.DEFAULT, ...(cacheRetention === "long" ? { ttl: CacheTTL.ONE_HOUR } : {}) },
+        });
     }
     return blocks;
 }
@@ -286,7 +345,7 @@ function normalizeToolCallId(id) {
     const sanitized = id.replace(/[^a-zA-Z0-9_-]/g, "_");
     return sanitized.length > 64 ? sanitized.slice(0, 64) : sanitized;
 }
-function convertMessages(context, model) {
+function convertMessages(context, model, cacheRetention) {
     const result = [];
     const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
     for (let i = 0; i < transformedMessages.length; i++) {
@@ -406,11 +465,16 @@ function convertMessages(context, model) {
                 throw new Error("Unknown message role");
         }
     }
-    // Add cache point to the last user message for supported Claude models
-    if (supportsPromptCaching(model) && result.length > 0) {
+    // Add cache point to the last user message for supported Claude models when caching is enabled
+    if (cacheRetention !== "none" && supportsPromptCaching(model) && result.length > 0) {
         const lastMessage = result[result.length - 1];
         if (lastMessage.role === ConversationRole.USER && lastMessage.content) {
-            lastMessage.content.push({ cachePoint: { type: CachePointType.DEFAULT } });
+            lastMessage.content.push({
+                cachePoint: {
+                    type: CachePointType.DEFAULT,
+                    ...(cacheRetention === "long" ? { ttl: CacheTTL.ONE_HOUR } : {}),
+                },
+            });
         }
     }
     return result;
@@ -459,23 +523,30 @@ function buildAdditionalModelRequestFields(model, options) {
         return undefined;
     }
     if (model.id.includes("anthropic.claude")) {
-        const defaultBudgets = {
-            minimal: 1024,
-            low: 2048,
-            medium: 8192,
-            high: 16384,
-            xhigh: 16384, // Claude doesn't support xhigh, clamp to high
-        };
-        // Custom budgets override defaults (xhigh not in ThinkingBudgets, use high)
-        const level = options.reasoning === "xhigh" ? "high" : options.reasoning;
-        const budget = options.thinkingBudgets?.[level] ?? defaultBudgets[options.reasoning];
-        const result = {
-            thinking: {
-                type: "enabled",
-                budget_tokens: budget,
-            },
-        };
-        if (options.interleavedThinking) {
+        const result = supportsAdaptiveThinking(model.id)
+            ? {
+                thinking: { type: "adaptive" },
+                output_config: { effort: mapThinkingLevelToEffort(options.reasoning) },
+            }
+            : (() => {
+                const defaultBudgets = {
+                    minimal: 1024,
+                    low: 2048,
+                    medium: 8192,
+                    high: 16384,
+                    xhigh: 16384, // Claude doesn't support xhigh, clamp to high
+                };
+                // Custom budgets override defaults (xhigh not in ThinkingBudgets, use high)
+                const level = options.reasoning === "xhigh" ? "high" : options.reasoning;
+                const budget = options.thinkingBudgets?.[level] ?? defaultBudgets[options.reasoning];
+                return {
+                    thinking: {
+                        type: "enabled",
+                        budget_tokens: budget,
+                    },
+                };
+            })();
+        if (options.interleavedThinking && !supportsAdaptiveThinking(model.id)) {
             result.anthropic_beta = ["interleaved-thinking-2025-05-14"];
         }
         return result;

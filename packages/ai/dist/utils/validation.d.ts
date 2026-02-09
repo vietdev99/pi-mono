@@ -1,3 +1,13 @@
+/**
+ * PATCH: pi-ai validation.ts - Claude Code Parameter Compatibility
+ *
+ * This patch adds support for Claude Code style parameters (file_path, old_string, new_string)
+ * by normalizing them to pi-coding-agent conventions (path, oldText, newText) BEFORE validation.
+ *
+ * INSTRUCTIONS:
+ * Replace the content of: pi-mono/packages/ai/src/utils/validation.ts
+ * with this entire file.
+ */
 import type { Tool, ToolCall } from "../types.js";
 /**
  * Finds a tool by name and validates the tool call arguments against its TypeBox schema

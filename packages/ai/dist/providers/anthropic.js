@@ -7,17 +7,28 @@ import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
 import { adjustMaxTokensForThinking, buildBaseOptions } from "./simple-options.js";
 import { transformMessages } from "./transform-messages.js";
 /**
- * Get cache TTL based on PI_CACHE_RETENTION env var.
- * Only applies to direct Anthropic API calls (api.anthropic.com).
- * Returns '1h' for long retention, undefined for default (5m).
+ * Resolve cache retention preference.
+ * Defaults to "short" and uses PI_CACHE_RETENTION for backward compatibility.
  */
-function getCacheTtl(baseUrl) {
-    if (typeof process !== "undefined" &&
-        process.env.PI_CACHE_RETENTION === "long" &&
-        baseUrl.includes("api.anthropic.com")) {
-        return "1h";
+function resolveCacheRetention(cacheRetention) {
+    if (cacheRetention) {
+        return cacheRetention;
     }
-    return undefined;
+    if (typeof process !== "undefined" && process.env.PI_CACHE_RETENTION === "long") {
+        return "long";
+    }
+    return "short";
+}
+function getCacheControl(baseUrl, cacheRetention) {
+    const retention = resolveCacheRetention(cacheRetention);
+    if (retention === "none") {
+        return { retention };
+    }
+    const ttl = retention === "long" && baseUrl.includes("api.anthropic.com") ? "1h" : undefined;
+    return {
+        retention,
+        cacheControl: { type: "ephemeral", ...(ttl && { ttl }) },
+    };
 }
 // Stealth mode: Mimic Claude Code's tool naming exactly
 const claudeCodeVersion = "2.1.2";
@@ -132,11 +143,10 @@ export const streamAnthropic = (model, context, options) => {
                 if (event.type === "message_start") {
                     // Capture initial token usage from message_start event
                     // This ensures we have input token counts even if the stream is aborted early
-                    // Use optional chaining for proxies that may not include usage in message_start
-                    output.usage.input = event.message?.usage?.input_tokens || 0;
-                    output.usage.output = event.message?.usage?.output_tokens || 0;
-                    output.usage.cacheRead = event.message?.usage?.cache_read_input_tokens || 0;
-                    output.usage.cacheWrite = event.message?.usage?.cache_creation_input_tokens || 0;
+                    output.usage.input = event.message.usage.input_tokens || 0;
+                    output.usage.output = event.message.usage.output_tokens || 0;
+                    output.usage.cacheRead = event.message.usage.cache_read_input_tokens || 0;
+                    output.usage.cacheWrite = event.message.usage.cache_creation_input_tokens || 0;
                     // Anthropic doesn't provide total_tokens, compute from components
                     output.usage.totalTokens =
                         output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
@@ -169,7 +179,7 @@ export const streamAnthropic = (model, context, options) => {
                             name: isOAuthToken
                                 ? fromClaudeCodeName(event.content_block.name, context.tools)
                                 : event.content_block.name,
-                            arguments: event.content_block.input,
+                            arguments: event.content_block.input ?? {},
                             partialJson: "",
                             index: event.index,
                         };
@@ -266,25 +276,22 @@ export const streamAnthropic = (model, context, options) => {
                     }
                     // Only update usage fields if present (not null).
                     // Preserves input_tokens from message_start when proxies omit it in message_delta.
-                    // Check if event.usage exists first (proxies may omit it entirely)
-                    if (event.usage) {
-                        if (event.usage.input_tokens != null) {
-                            output.usage.input = event.usage.input_tokens;
-                        }
-                        if (event.usage.output_tokens != null) {
-                            output.usage.output = event.usage.output_tokens;
-                        }
-                        if (event.usage.cache_read_input_tokens != null) {
-                            output.usage.cacheRead = event.usage.cache_read_input_tokens;
-                        }
-                        if (event.usage.cache_creation_input_tokens != null) {
-                            output.usage.cacheWrite = event.usage.cache_creation_input_tokens;
-                        }
-                        // Anthropic doesn't provide total_tokens, compute from components
-                        output.usage.totalTokens =
-                            output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-                        calculateCost(model, output.usage);
+                    if (event.usage.input_tokens != null) {
+                        output.usage.input = event.usage.input_tokens;
                     }
+                    if (event.usage.output_tokens != null) {
+                        output.usage.output = event.usage.output_tokens;
+                    }
+                    if (event.usage.cache_read_input_tokens != null) {
+                        output.usage.cacheRead = event.usage.cache_read_input_tokens;
+                    }
+                    if (event.usage.cache_creation_input_tokens != null) {
+                        output.usage.cacheWrite = event.usage.cache_creation_input_tokens;
+                    }
+                    // Anthropic doesn't provide total_tokens, compute from components
+                    output.usage.totalTokens =
+                        output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
+                    calculateCost(model, output.usage);
                 }
             }
             if (options?.signal?.aborted) {
@@ -307,6 +314,32 @@ export const streamAnthropic = (model, context, options) => {
     })();
     return stream;
 };
+/**
+ * Check if a model supports adaptive thinking (Opus 4.6+)
+ */
+function supportsAdaptiveThinking(modelId) {
+    // Opus 4.6 model IDs (with or without date suffix)
+    return modelId.includes("opus-4-6") || modelId.includes("opus-4.6");
+}
+/**
+ * Map ThinkingLevel to Anthropic effort levels for adaptive thinking
+ */
+function mapThinkingLevelToEffort(level) {
+    switch (level) {
+        case "minimal":
+            return "low";
+        case "low":
+            return "low";
+        case "medium":
+            return "medium";
+        case "high":
+            return "high";
+        case "xhigh":
+            return "max";
+        default:
+            return "high";
+    }
+}
 export const streamSimpleAnthropic = (model, context, options) => {
     const apiKey = options?.apiKey || getEnvApiKey(model.provider);
     if (!apiKey) {
@@ -315,6 +348,16 @@ export const streamSimpleAnthropic = (model, context, options) => {
     const base = buildBaseOptions(model, options, apiKey);
     if (!options?.reasoning) {
         return streamAnthropic(model, context, { ...base, thinkingEnabled: false });
+    }
+    // For Opus 4.6+: use adaptive thinking with effort level
+    // For older models: use budget-based thinking
+    if (supportsAdaptiveThinking(model.id)) {
+        const effort = mapThinkingLevelToEffort(options.reasoning);
+        return streamAnthropic(model, context, {
+            ...base,
+            thinkingEnabled: true,
+            effort,
+        });
     }
     const adjusted = adjustMaxTokensForThinking(base.maxTokens || 0, model.maxTokens, options.reasoning, options.thinkingBudgets);
     return streamAnthropic(model, context, {
@@ -365,33 +408,27 @@ function createClient(model, apiKey, interleavedThinking, optionsHeaders) {
     return { client, isOAuthToken: false };
 }
 function buildParams(model, context, isOAuthToken, options) {
+    const { cacheControl } = getCacheControl(model.baseUrl, options?.cacheRetention);
     const params = {
         model: model.id,
-        messages: convertMessages(context.messages, model, isOAuthToken),
+        messages: convertMessages(context.messages, model, isOAuthToken, cacheControl),
         max_tokens: options?.maxTokens || (model.maxTokens / 3) | 0,
         stream: true,
     };
     // For OAuth tokens, we MUST include Claude Code identity
-    const cacheTtl = getCacheTtl(model.baseUrl);
     if (isOAuthToken) {
         params.system = [
             {
                 type: "text",
                 text: "You are Claude Code, Anthropic's official CLI for Claude.",
-                cache_control: {
-                    type: "ephemeral",
-                    ...(cacheTtl && { ttl: cacheTtl }),
-                },
+                ...(cacheControl ? { cache_control: cacheControl } : {}),
             },
         ];
         if (context.systemPrompt) {
             params.system.push({
                 type: "text",
                 text: sanitizeSurrogates(context.systemPrompt),
-                cache_control: {
-                    type: "ephemeral",
-                    ...(cacheTtl && { ttl: cacheTtl }),
-                },
+                ...(cacheControl ? { cache_control: cacheControl } : {}),
             });
         }
     }
@@ -401,10 +438,7 @@ function buildParams(model, context, isOAuthToken, options) {
             {
                 type: "text",
                 text: sanitizeSurrogates(context.systemPrompt),
-                cache_control: {
-                    type: "ephemeral",
-                    ...(cacheTtl && { ttl: cacheTtl }),
-                },
+                ...(cacheControl ? { cache_control: cacheControl } : {}),
             },
         ];
     }
@@ -414,11 +448,22 @@ function buildParams(model, context, isOAuthToken, options) {
     if (context.tools) {
         params.tools = convertTools(context.tools, isOAuthToken);
     }
+    // Configure thinking mode: adaptive (Opus 4.6+) or budget-based (older models)
     if (options?.thinkingEnabled && model.reasoning) {
-        params.thinking = {
-            type: "enabled",
-            budget_tokens: options.thinkingBudgetTokens || 1024,
-        };
+        if (supportsAdaptiveThinking(model.id)) {
+            // Adaptive thinking: Claude decides when and how much to think
+            params.thinking = { type: "adaptive" };
+            if (options.effort) {
+                params.output_config = { effort: options.effort };
+            }
+        }
+        else {
+            // Budget-based thinking for older models
+            params.thinking = {
+                type: "enabled",
+                budget_tokens: options.thinkingBudgetTokens || 1024,
+            };
+        }
     }
     if (options?.toolChoice) {
         if (typeof options.toolChoice === "string") {
@@ -434,7 +479,7 @@ function buildParams(model, context, isOAuthToken, options) {
 function normalizeToolCallId(id) {
     return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 }
-function convertMessages(messages, model, isOAuthToken) {
+function convertMessages(messages, model, isOAuthToken, cacheControl) {
     const params = [];
     // Transform messages for cross-provider compatibility
     const transformedMessages = transformMessages(messages, model, normalizeToolCallId);
@@ -519,7 +564,7 @@ function convertMessages(messages, model, isOAuthToken) {
                         type: "tool_use",
                         id: block.id,
                         name: isOAuthToken ? toClaudeCodeName(block.name) : block.name,
-                        input: block.arguments,
+                        input: block.arguments ?? {},
                     });
                 }
             }
@@ -562,17 +607,24 @@ function convertMessages(messages, model, isOAuthToken) {
         }
     }
     // Add cache_control to the last user message to cache conversation history
-    if (params.length > 0) {
+    if (cacheControl && params.length > 0) {
         const lastMessage = params[params.length - 1];
         if (lastMessage.role === "user") {
-            // Add cache control to the last content block
             if (Array.isArray(lastMessage.content)) {
                 const lastBlock = lastMessage.content[lastMessage.content.length - 1];
                 if (lastBlock &&
                     (lastBlock.type === "text" || lastBlock.type === "image" || lastBlock.type === "tool_result")) {
-                    const cacheTtl = getCacheTtl(model.baseUrl);
-                    lastBlock.cache_control = { type: "ephemeral", ...(cacheTtl && { ttl: cacheTtl }) };
+                    lastBlock.cache_control = cacheControl;
                 }
+            }
+            else if (typeof lastMessage.content === "string") {
+                lastMessage.content = [
+                    {
+                        type: "text",
+                        text: lastMessage.content,
+                        cache_control: cacheControl,
+                    },
+                ];
             }
         }
     }

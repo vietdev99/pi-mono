@@ -9,7 +9,10 @@ export declare function getModels<TProvider extends KnownProvider>(provider: TPr
 export declare function calculateCost<TApi extends Api>(model: Model<TApi>, usage: Usage): Usage["cost"];
 /**
  * Check if a model supports xhigh thinking level.
- * Currently only certain OpenAI Codex models support this.
+ *
+ * Supported today:
+ * - GPT-5.2 / GPT-5.3 model families
+ * - Anthropic Messages API Opus 4.6 models (xhigh maps to adaptive effort "max")
  */
 export declare function supportsXhigh<TApi extends Api>(model: Model<TApi>): boolean;
 /**
