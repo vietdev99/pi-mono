@@ -197,6 +197,11 @@ export async function runRpcMode(session: AgentSession): Promise<never> {
 			return undefined as never;
 		},
 
+		pasteToEditor(text: string): void {
+			// Paste handling not supported in RPC mode - falls back to setEditorText
+			this.setEditorText(text);
+		},
+
 		setEditorText(text: string): void {
 			// Fire and forget - host can implement editor control
 			output({
@@ -290,6 +295,9 @@ export async function runRpcMode(session: AgentSession): Promise<never> {
 				const success = await session.switchSession(sessionPath);
 				return { cancelled: !success };
 			},
+			reload: async () => {
+				await session.reload();
+			},
 		},
 		shutdownHandler: () => {
 			shutdownRequested = true;
@@ -328,12 +336,12 @@ export async function runRpcMode(session: AgentSession): Promise<never> {
 			}
 
 			case "steer": {
-				await session.steer(command.message);
+				await session.steer(command.message, command.images);
 				return success(id, "steer");
 			}
 
 			case "follow_up": {
-				await session.followUp(command.message);
+				await session.followUp(command.message, command.images);
 				return success(id, "follow_up");
 			}
 
